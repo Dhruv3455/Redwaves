@@ -15,6 +15,12 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.view.ScaleGestureDetector
+import android.view.View
+import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.SeekBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -38,7 +44,27 @@ class MainActivity : AppCompatActivity() {
 
     private var isFlashEnabled = true
     private var isCapturing = false
+    private var isCaptureDone = true
+    private var isFlashDone = true
+
+    // Dropdown presets: brief ms pulses + 1 to 10 seconds
+    private val presetDurationsMs = listOf(
+        20L, 40L, 60L, 80L, 100L, 150L, 200L, 300L, 500L,
+        1000L, 2000L, 3000L, 4000L, 5000L, 6000L, 7000L, 8000L, 9000L, 10000L
+    )
+
+    // Slider steps: 10-500ms (10ms steps), 600-900ms (100ms steps), 1-10s (0.5s steps)
+    private val sliderStepsMs: List<Long> = buildList {
+        for (ms in 10L..500L step 10L) add(ms)
+        for (ms in 600L..900L step 100L) add(ms)
+        for (ms in 1000L..10000L step 500L) add(ms)
+    }
+
+    private var flashDurationMs = 100L
+    private var isUpdatingDurationUi = false
+
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var torchOffRunnable: Runnable? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -62,6 +88,7 @@ class MainActivity : AppCompatActivity() {
             permissionLauncher.launch(requiredPermissions())
         }
 
+        setupFlashDurationControls()
         updateFlashButtonUI()
 
         binding.btnCapture.setOnClickListener { takePhoto() }
@@ -80,19 +107,134 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        mainHandler.removeCallbacksAndMessages(null)
-        camera?.cameraControl?.enableTorch(false)
+        cancelTorchTimerAndTurnOff()
+        isCaptureDone = true
+        isFlashDone = true
         isCapturing = false
         binding.btnCapture.isEnabled = true
+    }
+
+    private fun formatDuration(ms: Long): String {
+        return when {
+            ms < 1000L -> "$ms ms"
+            ms % 1000L == 0L -> "${ms / 1000L} s"
+            else -> String.format(Locale.US, "%.1f s", ms / 1000.0)
+        }
+    }
+
+    private fun formatDurationTag(ms: Long): String {
+        return when {
+            ms < 1000L -> "${ms}ms"
+            ms % 1000L == 0L -> "${ms / 1000L}s"
+            else -> String.format(Locale.US, "%.1fs", ms / 1000.0)
+        }
+    }
+
+    private fun setupFlashDurationControls() {
+        val presetLabels = presetDurationsMs.map { formatDuration(it) } + "Custom"
+
+        val adapter = object : ArrayAdapter<String>(
+            this,
+            android.R.layout.simple_spinner_item,
+            presetLabels
+        ) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val view = super.getView(position, convertView, parent)
+                if (view is TextView) {
+                    view.setTextColor(Color.WHITE)
+                    view.textSize = 14f
+                }
+                return view
+            }
+
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val view = super.getDropDownView(position, convertView, parent)
+                if (view is TextView) {
+                    view.setTextColor(Color.WHITE)
+                    view.setBackgroundColor(Color.parseColor("#1E1E26"))
+                    view.textSize = 15f
+                    val pad = (12 * resources.displayMetrics.density).toInt()
+                    view.setPadding(pad, pad, pad, pad)
+                }
+                return view
+            }
+        }
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        binding.spinnerFlashDuration.adapter = adapter
+        binding.seekBarFlashDuration.max = sliderStepsMs.lastIndex
+
+        // Default to 100 ms (index 4 in presets)
+        isUpdatingDurationUi = true
+        binding.spinnerFlashDuration.setSelection(4)
+        val defaultSliderPos = sliderStepsMs.indexOf(flashDurationMs).coerceAtLeast(0)
+        binding.seekBarFlashDuration.progress = defaultSliderPos
+        binding.tvFlashDurationValue.text = formatDuration(flashDurationMs)
+        isUpdatingDurationUi = false
+
+        binding.spinnerFlashDuration.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (isUpdatingDurationUi) return
+                if (position < presetDurationsMs.size) {
+                    flashDurationMs = presetDurationsMs[position]
+                    isUpdatingDurationUi = true
+                    val sliderPos = sliderStepsMs.indexOf(flashDurationMs)
+                    if (sliderPos >= 0) {
+                        binding.seekBarFlashDuration.progress = sliderPos
+                    }
+                    binding.tvFlashDurationValue.text = formatDuration(flashDurationMs)
+                    isUpdatingDurationUi = false
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        binding.seekBarFlashDuration.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (isUpdatingDurationUi || !fromUser) return
+                flashDurationMs = sliderStepsMs[progress.coerceIn(0, sliderStepsMs.lastIndex)]
+                binding.tvFlashDurationValue.text = formatDuration(flashDurationMs)
+
+                val presetIndex = presetDurationsMs.indexOf(flashDurationMs)
+                val targetIndex = if (presetIndex >= 0) presetIndex else presetDurationsMs.size
+                isUpdatingDurationUi = true
+                binding.spinnerFlashDuration.setSelection(targetIndex)
+                isUpdatingDurationUi = false
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
     }
 
     private fun updateFlashButtonUI() {
         if (isFlashEnabled) {
             binding.btnFlash.text = "Flash: ON"
             binding.btnFlash.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#D90429"))
+            binding.spinnerFlashDuration.isEnabled = true
+            binding.seekBarFlashDuration.isEnabled = true
+            binding.flashSliderRow.alpha = 1.0f
+            binding.spinnerFlashDuration.alpha = 1.0f
         } else {
             binding.btnFlash.text = "Flash: OFF"
             binding.btnFlash.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#33333D"))
+            binding.spinnerFlashDuration.isEnabled = false
+            binding.seekBarFlashDuration.isEnabled = false
+            binding.flashSliderRow.alpha = 0.4f
+            binding.spinnerFlashDuration.alpha = 0.4f
+        }
+    }
+
+    private fun cancelTorchTimerAndTurnOff() {
+        torchOffRunnable?.let { mainHandler.removeCallbacks(it) }
+        torchOffRunnable = null
+        camera?.cameraControl?.enableTorch(false)
+    }
+
+    private fun checkCaptureAndFlashFinished() {
+        if (isCaptureDone && isFlashDone) {
+            isCapturing = false
+            binding.btnCapture.isEnabled = true
         }
     }
 
@@ -126,7 +268,7 @@ class MainActivity : AppCompatActivity() {
                 it.surfaceProvider = binding.previewView.surfaceProvider
             }
 
-            // Keep CameraX internal flash OFF so Android never fires a double pre-flash
+            // Keep internal flash OFF to prevent Android's double pre-flash
             imageCapture = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                 .setFlashMode(ImageCapture.FLASH_MODE_OFF)
@@ -190,25 +332,53 @@ class MainActivity : AppCompatActivity() {
 
         val cam = camera
         val shouldUseSingleFlash = isFlashEnabled && (cam?.cameraInfo?.hasFlashUnit() == true)
+        val durationAtClick = flashDurationMs
 
         if (shouldUseSingleFlash && cam != null) {
+            isCaptureDone = false
+            isFlashDone = false
+
             val torchFuture = cam.cameraControl.enableTorch(true)
             torchFuture.addListener({
-                mainHandler.postDelayed({
-                    if (isFinishing || isDestroyed) {
-                        cam.cameraControl.enableTorch(false)
-                        return@postDelayed
-                    }
-                    executeCapture(capture, turnOffTorchAfter = true)
-                }, 150L)
+                try {
+                    torchFuture.get()
+                } catch (e: Exception) {
+                    cancelTorchTimerAndTurnOff()
+                    isCaptureDone = true
+                    isFlashDone = true
+                    checkCaptureAndFlashFinished()
+                    Toast.makeText(this, "Flash error: ${e.message}", Toast.LENGTH_SHORT).show()
+                    return@addListener
+                }
+
+                if (isFinishing || isDestroyed) {
+                    cancelTorchTimerAndTurnOff()
+                    return@addListener
+                }
+
+                // Keep LED on for the exact selected duration (20ms up to 10s), then shut off
+                val offTask = Runnable {
+                    torchOffRunnable = null
+                    camera?.cameraControl?.enableTorch(false)
+                    isFlashDone = true
+                    checkCaptureAndFlashFinished()
+                }
+                torchOffRunnable = offTask
+                mainHandler.postDelayed(offTask, durationAtClick)
+
+                // Trigger shutter while LED is active
+                executeCapture(capture, usedFlash = true, durationMs = durationAtClick)
             }, ContextCompat.getMainExecutor(this))
         } else {
-            executeCapture(capture, turnOffTorchAfter = false)
+            isCaptureDone = false
+            isFlashDone = true
+            executeCapture(capture, usedFlash = false, durationMs = 0L)
         }
     }
 
-    private fun executeCapture(capture: ImageCapture, turnOffTorchAfter: Boolean) {
-        val fileName = "Redwaves_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+    private fun executeCapture(capture: ImageCapture, usedFlash: Boolean, durationMs: Long) {
+        val tag = if (usedFlash) formatDurationTag(durationMs) else "OFF"
+        val fileName = "Redwaves_${tag}_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
             .format(System.currentTimeMillis())
 
         val legacyFilePath: String?
@@ -240,11 +410,8 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                    if (turnOffTorchAfter) {
-                        camera?.cameraControl?.enableTorch(false)
-                    }
-                    isCapturing = false
-                    binding.btnCapture.isEnabled = true
+                    isCaptureDone = true
+                    checkCaptureAndFlashFinished()
 
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                         legacyFilePath?.let { path ->
@@ -256,15 +423,17 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                     }
-                    Toast.makeText(this@MainActivity, "Saved to Gallery", Toast.LENGTH_SHORT).show()
+                    val msg = if (usedFlash) "Saved (${formatDuration(durationMs)})" else "Saved (Flash OFF)"
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                 }
 
                 override fun onError(exc: ImageCaptureException) {
-                    if (turnOffTorchAfter) {
-                        camera?.cameraControl?.enableTorch(false)
+                    if (usedFlash) {
+                        cancelTorchTimerAndTurnOff()
                     }
-                    isCapturing = false
-                    binding.btnCapture.isEnabled = true
+                    isCaptureDone = true
+                    isFlashDone = true
+                    checkCaptureAndFlashFinished()
                     Toast.makeText(this@MainActivity, "Capture failed: ${exc.message}", Toast.LENGTH_SHORT).show()
                 }
             }
