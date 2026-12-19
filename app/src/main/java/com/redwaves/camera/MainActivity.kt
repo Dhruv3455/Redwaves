@@ -5,10 +5,14 @@ import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.view.ScaleGestureDetector
 import android.widget.Toast
@@ -32,6 +36,10 @@ class MainActivity : AppCompatActivity() {
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
 
+    private var isFlashEnabled = true
+    private var isCapturing = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
@@ -54,14 +62,38 @@ class MainActivity : AppCompatActivity() {
             permissionLauncher.launch(requiredPermissions())
         }
 
+        updateFlashButtonUI()
+
         binding.btnCapture.setOnClickListener { takePhoto() }
         binding.btnZoomIn.setOnClickListener { adjustZoom(0.5f) }
         binding.btnZoomOut.setOnClickListener { adjustZoom(-0.5f) }
         binding.btnLibrary.setOnClickListener {
             startActivity(Intent(this, LibraryActivity::class.java))
         }
+        binding.btnFlash.setOnClickListener {
+            isFlashEnabled = !isFlashEnabled
+            updateFlashButtonUI()
+        }
 
         setupPinchToZoom()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        mainHandler.removeCallbacksAndMessages(null)
+        camera?.cameraControl?.enableTorch(false)
+        isCapturing = false
+        binding.btnCapture.isEnabled = true
+    }
+
+    private fun updateFlashButtonUI() {
+        if (isFlashEnabled) {
+            binding.btnFlash.text = "Flash: ON"
+            binding.btnFlash.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#D90429"))
+        } else {
+            binding.btnFlash.text = "Flash: OFF"
+            binding.btnFlash.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#33333D"))
+        }
     }
 
     private fun requiredPermissions(): Array<String> {
@@ -94,9 +126,10 @@ class MainActivity : AppCompatActivity() {
                 it.surfaceProvider = binding.previewView.surfaceProvider
             }
 
+            // Keep CameraX internal flash OFF so Android never fires a double pre-flash
             imageCapture = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                .setFlashMode(ImageCapture.FLASH_MODE_ON)
+                .setFlashMode(ImageCapture.FLASH_MODE_OFF)
                 .build()
 
             try {
@@ -149,11 +182,34 @@ class MainActivity : AppCompatActivity() {
 
     private fun takePhoto() {
         val capture = imageCapture ?: return
+        if (isCapturing) return
+        isCapturing = true
+        binding.btnCapture.isEnabled = false
+
+        capture.flashMode = ImageCapture.FLASH_MODE_OFF
+
+        val cam = camera
+        val shouldUseSingleFlash = isFlashEnabled && (cam?.cameraInfo?.hasFlashUnit() == true)
+
+        if (shouldUseSingleFlash && cam != null) {
+            val torchFuture = cam.cameraControl.enableTorch(true)
+            torchFuture.addListener({
+                mainHandler.postDelayed({
+                    if (isFinishing || isDestroyed) {
+                        cam.cameraControl.enableTorch(false)
+                        return@postDelayed
+                    }
+                    executeCapture(capture, turnOffTorchAfter = true)
+                }, 150L)
+            }, ContextCompat.getMainExecutor(this))
+        } else {
+            executeCapture(capture, turnOffTorchAfter = false)
+        }
+    }
+
+    private fun executeCapture(capture: ImageCapture, turnOffTorchAfter: Boolean) {
         val fileName = "Redwaves_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
             .format(System.currentTimeMillis())
-
-        camera?.cameraControl?.enableTorch(false)
-        capture.flashMode = ImageCapture.FLASH_MODE_ON
 
         val legacyFilePath: String?
         val outputOptions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -184,6 +240,12 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                    if (turnOffTorchAfter) {
+                        camera?.cameraControl?.enableTorch(false)
+                    }
+                    isCapturing = false
+                    binding.btnCapture.isEnabled = true
+
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                         legacyFilePath?.let { path ->
                             MediaScannerConnection.scanFile(
@@ -198,6 +260,11 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onError(exc: ImageCaptureException) {
+                    if (turnOffTorchAfter) {
+                        camera?.cameraControl?.enableTorch(false)
+                    }
+                    isCapturing = false
+                    binding.btnCapture.isEnabled = true
                     Toast.makeText(this@MainActivity, "Capture failed: ${exc.message}", Toast.LENGTH_SHORT).show()
                 }
             }
